@@ -2777,3 +2777,78 @@ def test_cuda_torch_compile_fullgraph_dynamic_alloc_and_out() -> None:
             assert ret_inf is y_out_inf
             assert 1 <= (y_out_inf._version - v0_inf) <= 2
             assert torch.allclose(y_out_inf, ref, atol=1e-3, rtol=1e-3)
+
+
+def test_bf12_csr_validated_cache_recognizes_live_view_alias_during_capture():
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA device required")
+    from b12x.gemm.bf12_csr_gemv import _weight, pack_bf12_csr_weight
+
+    dev = torch.device("cuda", torch.cuda.current_device())
+    w_bf16 = torch.randn((256, 256), device=dev, dtype=torch.bfloat16) * 0.05
+    w = pack_bf12_csr_weight(w_bf16)
+    _weight._ensure_csr_validated_raw(
+        w.packed_dense, w.csr_row_ptr, w.csr_col_val, w.out_features, w.in_features
+    )
+
+    # 1. Zero-copy view/as_strided alias sharing storage and _version hits cache.
+    pd_alias = w.packed_dense.as_strided(w.packed_dense.shape, w.packed_dense.stride())
+    rp_alias = w.csr_row_ptr.as_strided(w.csr_row_ptr.shape, w.csr_row_ptr.stride())
+    cv_alias = w.csr_col_val.as_strided(w.csr_col_val.shape, w.csr_col_val.stride())
+    assert pd_alias is not w.packed_dense
+    assert _weight._is_csr_cached_valid(
+        pd_alias, rp_alias, cv_alias, w.out_features, w.in_features
+    )
+
+    # 2. Sub-storage set_() alias (as built by AOT storage_region lowering) has an
+    #    independent _version counter but identical CUDA addresses and live owner.
+    def _sub_storage_alias(t: torch.Tensor) -> torch.Tensor:
+        begin = int(t.storage_offset()) * t.element_size()
+        end = begin + t.numel() * t.element_size()
+        sub = t.untyped_storage()[begin:end]
+        return (
+            t.new_empty(0, dtype=torch.uint8)
+            .set_(sub, 0, (end - begin,), (1,))
+            .view(t.dtype)
+            .as_strided(tuple(t.shape), tuple(t.stride()), 0)
+        )
+
+    pd_sub = _sub_storage_alias(w.packed_dense)
+    rp_sub = _sub_storage_alias(w.csr_row_ptr)
+    cv_sub = _sub_storage_alias(w.csr_col_val)
+    assert pd_sub._version != w.packed_dense._version
+    assert _weight._is_csr_cached_valid(
+        pd_sub, rp_sub, cv_sub, w.out_features, w.in_features
+    )
+
+    # 3. Inference-mode view over a live non-inference validated owner hits cache.
+    with torch.inference_mode():
+        pd_inf = w.packed_dense.view(torch.uint8).as_strided(w.packed_dense.shape, w.packed_dense.stride())
+        rp_inf = w.csr_row_ptr.view(torch.int32).as_strided(w.csr_row_ptr.shape, w.csr_row_ptr.stride())
+        cv_inf = w.csr_col_val.view(torch.uint32).as_strided(w.csr_col_val.shape, w.csr_col_val.stride())
+        assert pd_inf.is_inference()
+        assert _weight._is_csr_cached_valid(
+            pd_inf, rp_inf, cv_inf, w.out_features, w.in_features
+        )
+
+    # 4. Explicit eviction via an alias clears the address certificate too.
+    _weight._evict_csr_validated(pd_sub, rp_sub, cv_sub)
+    assert not _weight._is_csr_cached_valid(
+        pd_sub, rp_sub, cv_sub, w.out_features, w.in_features
+    )
+    w.validate_csr()
+    assert _weight._is_csr_cached_valid(
+        pd_sub, rp_sub, cv_sub, w.out_features, w.in_features
+    )
+
+    # 5. In-place mutation of the owner invalidates both the owner and all aliases.
+    w.csr_row_ptr[0] = w.csr_row_ptr[0]
+    assert not _weight._is_csr_cached_valid(
+        w.packed_dense, w.csr_row_ptr, w.csr_col_val, w.out_features, w.in_features
+    )
+    assert not _weight._is_csr_cached_valid(
+        pd_alias, rp_alias, cv_alias, w.out_features, w.in_features
+    )
+    assert not _weight._is_csr_cached_valid(
+        pd_sub, rp_sub, cv_sub, w.out_features, w.in_features
+    )

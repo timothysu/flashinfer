@@ -321,6 +321,38 @@ _VALIDATED_CSR_CACHE: dict[
     tuple[int, int, int],
     tuple[weakref.ref, weakref.ref, weakref.ref, tuple[object, ...]],
 ] = {}
+_VALIDATED_CSR_BY_ADDR: dict[
+    tuple[object, ...],
+    tuple[weakref.ref, weakref.ref, weakref.ref, tuple[object, ...]],
+] = {}
+
+
+def _csr_addr_key(
+    packed_dense: torch.Tensor,
+    csr_row_ptr: torch.Tensor,
+    csr_col_val: torch.Tensor,
+    n: int,
+    k: int,
+) -> tuple[object, ...] | None:
+    if (
+        not isinstance(packed_dense, torch.Tensor)
+        or not isinstance(csr_row_ptr, torch.Tensor)
+        or not isinstance(csr_col_val, torch.Tensor)
+        or packed_dense.device.type != "cuda"
+        or is_fake(packed_dense)
+    ):
+        return None
+    return (
+        packed_dense.device,
+        int(packed_dense.data_ptr()),
+        tuple(packed_dense.shape),
+        int(csr_row_ptr.data_ptr()),
+        tuple(csr_row_ptr.shape),
+        int(csr_col_val.data_ptr()),
+        tuple(csr_col_val.shape),
+        int(n),
+        int(k),
+    )
 
 
 def _csr_cache_fingerprint(
@@ -759,8 +791,30 @@ def _evict_csr_validated(
     csr_col_val: torch.Tensor,
 ) -> None:
     key = (id(packed_dense), id(csr_row_ptr), id(csr_col_val))
+    addr_ptrs = None
+    if (
+        isinstance(packed_dense, torch.Tensor)
+        and isinstance(csr_row_ptr, torch.Tensor)
+        and isinstance(csr_col_val, torch.Tensor)
+        and packed_dense.device.type == "cuda"
+        and not is_fake(packed_dense)
+    ):
+        addr_ptrs = (
+            packed_dense.device,
+            int(packed_dense.data_ptr()),
+            int(csr_row_ptr.data_ptr()),
+            int(csr_col_val.data_ptr()),
+        )
     with _VALIDATED_CSR_LOCK:
         _VALIDATED_CSR_CACHE.pop(key, None)
+        if addr_ptrs is not None:
+            stale = [
+                addr_key
+                for addr_key in _VALIDATED_CSR_BY_ADDR
+                if (addr_key[0], addr_key[1], addr_key[3], addr_key[5]) == addr_ptrs
+            ]
+            for addr_key in stale:
+                _VALIDATED_CSR_BY_ADDR.pop(addr_key, None)
 
 
 def _is_csr_cached_valid(
@@ -770,21 +824,34 @@ def _is_csr_cached_valid(
     n: int,
     k: int,
 ) -> bool:
-    fp = _csr_cache_fingerprint(packed_dense, csr_row_ptr, csr_col_val, n, k)
-    if fp is None:
+    addr = _csr_addr_key(packed_dense, csr_row_ptr, csr_col_val, n, k)
+    if addr is None:
         return False
+    fp = _csr_cache_fingerprint(packed_dense, csr_row_ptr, csr_col_val, n, k)
     key = (id(packed_dense), id(csr_row_ptr), id(csr_col_val))
     with _VALIDATED_CSR_LOCK:
-        entry = _VALIDATED_CSR_CACHE.get(key)
-    if entry is None:
-        return False
-    w_pd, w_rp, w_cv, cached_fp = entry
-    return (
-        w_pd() is packed_dense
-        and w_rp() is csr_row_ptr
-        and w_cv() is csr_col_val
-        and cached_fp == fp
-    )
+        entry = _VALIDATED_CSR_CACHE.get(key) if fp is not None else None
+        addr_entry = _VALIDATED_CSR_BY_ADDR.get(addr)
+    if entry is not None:
+        w_pd, w_rp, w_cv, cached_fp = entry
+        if (
+            w_pd() is packed_dense
+            and w_rp() is csr_row_ptr
+            and w_cv() is csr_col_val
+        ):
+            # Exact object hit: fail closed immediately if this tensor was mutated.
+            return cached_fp == fp
+    if addr_entry is not None:
+        w_pd, w_rp, w_cv, owner_fp = addr_entry
+        pd_obj, rp_obj, cv_obj = w_pd(), w_rp(), w_cv()
+        if (
+            pd_obj is not None
+            and rp_obj is not None
+            and cv_obj is not None
+            and _csr_cache_fingerprint(pd_obj, rp_obj, cv_obj, n, k) == owner_fp
+        ):
+            return True
+    return False
 
 
 def _record_validated_csr(
@@ -795,22 +862,42 @@ def _record_validated_csr(
     k: int,
 ) -> None:
     fp = _csr_cache_fingerprint(packed_dense, csr_row_ptr, csr_col_val, n, k)
-    if fp is None:
+    addr = _csr_addr_key(packed_dense, csr_row_ptr, csr_col_val, n, k)
+    if fp is None or addr is None:
         return
     key = (id(packed_dense), id(csr_row_ptr), id(csr_col_val))
 
-    def _evict(_ref, k_evict=key):
+    def _evict(_ref, k_evict=key, fp_evict=fp, addr_evict=addr):
         with _VALIDATED_CSR_LOCK:
-            _VALIDATED_CSR_CACHE.pop(k_evict, None)
+            cur = _VALIDATED_CSR_CACHE.get(k_evict)
+            if cur is not None and cur[3] == fp_evict:
+                _VALIDATED_CSR_CACHE.pop(k_evict, None)
+            addr_cur = _VALIDATED_CSR_BY_ADDR.get(addr_evict)
+            if addr_cur is not None and any(r() is None for r in addr_cur[:3]):
+                _VALIDATED_CSR_BY_ADDR.pop(addr_evict, None)
 
-    entry = (
-        weakref.ref(packed_dense, _evict),
-        weakref.ref(csr_row_ptr, _evict),
-        weakref.ref(csr_col_val, _evict),
-        fp,
-    )
+    w_pd = weakref.ref(packed_dense, _evict)
+    w_rp = weakref.ref(csr_row_ptr, _evict)
+    w_cv = weakref.ref(csr_col_val, _evict)
+    entry = (w_pd, w_rp, w_cv, fp)
     with _VALIDATED_CSR_LOCK:
         _VALIDATED_CSR_CACHE[key] = entry
+        # Retain an existing live, unmutated owner for addr so transient views do not
+        # displace a long-lived persistent owner entry.
+        existing = _VALIDATED_CSR_BY_ADDR.get(addr)
+        replace_addr = existing is None
+        if not replace_addr:
+            e_pd, e_rp, e_cv, e_fp = existing
+            pd_obj, rp_obj, cv_obj = e_pd(), e_rp(), e_cv()
+            if (
+                pd_obj is None
+                or rp_obj is None
+                or cv_obj is None
+                or _csr_cache_fingerprint(pd_obj, rp_obj, cv_obj, n, k) != e_fp
+            ):
+                replace_addr = True
+        if replace_addr:
+            _VALIDATED_CSR_BY_ADDR[addr] = (w_pd, w_rp, w_cv, fp)
 
 
 def _ensure_csr_validated_raw(
